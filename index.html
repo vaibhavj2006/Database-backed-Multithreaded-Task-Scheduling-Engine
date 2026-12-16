@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task Scheduling Engine</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f3f4f6; color: #1f2937; }
+  header { background: #1e3a8a; color: white; padding: 16px 24px; }
+  h1 { font-size: 20px; margin: 0; }
+  main { max-width: 1000px; margin: auto; padding: 16px; }
+  section { background: white; border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  input, select, button { font: inherit; padding: 6px 10px; margin: 0 8px 8px 0; border: 1px solid #cbd5e1; border-radius: 6px; }
+  input[type=number] { width: 80px; }
+  button { background: #1d4ed8; color: white; border: none; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.red { background: #b91c1c; margin: 0; padding: 2px 10px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e7eb; }
+  .box { display: inline-block; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 14px; margin: 0 8px 8px 0; min-width: 90px; }
+  .box b { display: block; font-size: 18px; }
+  .lane { display: flex; align-items: center; margin-bottom: 6px; }
+  .lane span { width: 80px; flex: none; }
+  .track { position: relative; flex: 1; height: 30px; background: #e5e7eb; }
+  .bar { position: absolute; top: 0; height: 30px; color: white; font-size: 12px; line-height: 30px;
+         text-align: center; overflow: hidden; border-right: 1px solid white; box-sizing: border-box; }
+  #message { color: #b91c1c; }
+</style>
+</head>
+<body>
+<header><h1>Database-backed Multithreaded Task Scheduling Engine</h1></header>
+<main>
+  <section>
+    <h2>Add task</h2>
+    <form id="addForm">
+      <label>Name <input name="name" required maxlength="100"></label>
+      <label>Priority <input name="priority" type="number" min="1" max="10" value="1" required></label>
+      <label>Arrival (ms) <input name="arrival" type="number" min="0" max="10000" value="0" required></label>
+      <label>Burst (ms) <input name="burst" type="number" min="1" max="10000" value="500" required></label>
+      <button>Add</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>Run scheduler</h2>
+    <form id="runForm">
+      <label>Algorithm
+        <select name="algorithm">
+          <option value="1">FCFS</option><option value="2">SJF</option>
+          <option value="3">Priority</option><option value="4">Round Robin</option>
+        </select></label>
+      <label>Quantum (ms) <input name="quantum" type="number" min="50" max="5000" value="200" required></label>
+      <label>Workers <input name="workers" type="number" min="1" max="4" value="2" required></label>
+      <button>Run</button>
+      <button type="button" id="reset">Reset tasks</button>
+    </form>
+    <div id="message" role="alert"></div>
+  </section>
+
+  <section><h2>Worker threads (lower Priority number runs first)</h2><div id="workers"></div></section>
+  <section><h2>Ready queue</h2><div id="queue"></div></section>
+  <section><h2>Gantt chart</h2><div id="gantt"></div></section>
+  <section><h2>Results</h2><div id="results"></div></section>
+  <section>
+    <h2>Tasks in MySQL</h2>
+    <table>
+      <thead><tr><th>ID</th><th>Name</th><th>Priority</th><th>Arrival</th><th>Burst</th><th>Status</th><th>Turnaround</th><th>Waiting</th><th></th></tr></thead>
+      <tbody id="tasks"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const colors = ['#1d4ed8', '#047857', '#b45309', '#7c3aed', '#be123c', '#0e7490'];
+
+// Create an element (textContent keeps task names safe)
+function make(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function box(label, value) {
+  const d = make('div', label, 'box');
+  d.append(make('b', value));
+  return d;
+}
+
+async function send(path, data) {
+  try {
+    const res = await fetch(path, { method: 'POST', body: new URLSearchParams(data) });
+    $('message').textContent = res.ok ? '' : await res.text();
+    return res.ok;
+  } catch { $('message').textContent = 'Server is not running'; return false; }
+}
+
+$('addForm').onsubmit = async e => {
+  e.preventDefault();
+  if (await send('/api/add', new FormData(e.target))) e.target.elements.name.value = '';
+};
+$('runForm').onsubmit = e => { e.preventDefault(); send('/api/run', new FormData(e.target)); };
+$('reset').onclick = () => send('/api/reset', {});
+
+function draw(s) {
+  document.querySelectorAll('#addForm button, #runForm button').forEach(b => b.disabled = s.running);
+
+  $('workers').replaceChildren(...(s.workers.length ? s.workers.map((id, i) =>
+    box('Worker ' + (i + 1), id ? 'Task ' + id : 'Idle')) : [make('span', 'Press Run to start')]));
+  $('queue').replaceChildren(...(s.queue.length ? s.queue.map(id =>
+    box('Waiting', 'Task ' + id)) : [make('span', 'Empty')]));
+
+  // Gantt chart: one row per worker
+  const end = Math.max(1, ...s.log.map(r => +r[3]));
+  const lanes = [];
+  for (let w = 1; s.log.length && w <= s.workerCount; w++) {
+    const lane = make('div', undefined, 'lane'), track = make('div', undefined, 'track');
+    lane.append(make('span', 'Worker ' + w), track);
+    for (const [worker, task, from, to] of s.log) {
+      if (+worker !== w) continue;
+      const bar = make('div', 'T' + task, 'bar');
+      bar.style.left = 100 * from / end + '%';
+      bar.style.width = 100 * (to - from) / end + '%';
+      bar.style.background = colors[task % colors.length];
+      bar.title = `Task ${task}: ${from} to ${to} ms`;
+      track.append(bar);
+    }
+    lanes.push(lane);
+  }
+  if (lanes.length) lanes.push(make('div', `Time: 0 to ${end} ms`));
+  $('gantt').replaceChildren(...(lanes.length ? lanes : [make('span', 'Appears as tasks run')]));
+
+  let n = 0, turn = 0, wait = 0, resp = 0, busy = 0, length = 0;
+  $('tasks').replaceChildren(...s.tasks.map(([id, name, pr, arrival, burst, status, start, finish]) => {
+    const row = make('tr');
+    let tat = '-', wt = '-';
+    if (status === 'done' && finish !== '') {
+      tat = finish - arrival;
+      wt = Math.max(0, tat - burst);
+      n++; turn += tat; wait += wt; resp += start - arrival; busy += +burst;
+      length = Math.max(length, +finish);
+    }
+    for (const v of [id, name, pr, arrival, burst, status, tat, wt]) row.append(make('td', v));
+    const del = make('button', 'Delete', 'red');
+    del.disabled = s.running;
+    del.onclick = () => send('/api/delete', { id });
+    const cell = make('td');
+    cell.append(del);
+    row.append(cell);
+    return row;
+  }));
+
+  $('results').replaceChildren(...(n && !s.running ? [
+    box('Avg turnaround', Math.round(turn / n) + ' ms'),
+    box('Avg waiting', Math.round(wait / n) + ' ms'),
+    box('Avg response', Math.round(resp / n) + ' ms'),
+    box('Throughput', (n * 1000 / length).toFixed(2) + ' /s'),
+    box('CPU utilization', Math.round(100 * busy / (length * s.workerCount)) + ' %')
+  ] : [make('span', 'Shown after the run finishes')]));
+}
+
+// Ask the backend for the latest data a few times a second
+let last = '';
+async function refresh() {
+  try {
+    const text = await (await fetch('/api/state')).text();
+    if (text !== last) { draw(JSON.parse(text)); last = text; }
+  } catch { $('message').textContent = 'Server is not running'; }
+  setTimeout(refresh, 300);
+}
+refresh();
+</script>
+</body>
+</html>
